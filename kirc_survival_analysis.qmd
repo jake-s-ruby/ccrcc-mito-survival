@@ -1,0 +1,737 @@
+---
+title: "Mitochondrial OXPHOS Signature and Survival in Early-Stage ccRCC"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+Load required packages and set global chunk/plot options.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                       fig.width = 7, fig.height = 5)
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(data.table)
+library(survival)
+library(survminer)
+library(glmnet)
+library(ggplot2)
+library(knitr)
+
+dir.create("figures", showWarnings = FALSE, recursive = TRUE)
+```
+
+## Data loading
+
+Preprocessing (`mito_kirc_data_preprocess.R`) is slow (DESeq2 size-factor estimation on the full transcriptome, \~60K genes), so it's kept as a separate run-once script rather than a chunk. This chunk sources it only if the processed outputs don't already exist.
+
+```{r load-data}
+
+processed_files <- c(
+  "data/processed/kirc_mito_vst.rds",
+  "data/processed/kirc_clinical.rds",
+  "data/processed/kirc_mito_annotation.rds",
+  "data/processed/qc_metrics.rds"
+)
+
+# skip preprocess step if vst_counts was previously generated
+if (!all(file.exists(processed_files))) {
+  message("Processed data not found — running preprocessing step (this will take a while)...")
+  source("mito_kirc_data_preprocess.R")
+} else {
+  message("Processed data found — skipping preprocessing.")
+}
+
+# load all data from preprocess script
+vst   <- readRDS("data/processed/kirc_mito_vst.rds")       
+clin  <- readRDS("data/processed/kirc_clinical.rds")
+annot <- readRDS("data/processed/kirc_mito_annotation.rds") %>% as.data.frame()
+qc    <- readRDS("data/processed/qc_metrics.rds")
+
+symbol_map <- annot$symbol[match(colnames(vst), annot$ensembl)]
+colnames(vst) <- symbol_map
+
+# verify dimensions of counts, annotations data
+dim(vst)
+dim(clin)
+dim(annot)
+```
+
+## Building pathway-level features
+
+### Drop mtDNA-encoded (MT-\*) genes
+
+The 13 mtDNA-encoded genes follow their own mitochondrial transcription system separate from the nuclear-encoded pathways. Thus, the mtDNA genes are excluded from this analysis.
+
+```{r drop-mt-genes}
+mt_genes <- annot$symbol[str_starts(annot$symbol, "MT-")]
+
+cat(sprintf("Dropping %d mtDNA-encoded (MT-*) genes: %s\n",
+            length(mt_genes), paste(mt_genes, collapse = ", ")))
+
+annot <- annot %>% filter(!symbol %in% mt_genes)
+keep_genes <- intersect(colnames(vst), annot$symbol)
+vst <- vst[, keep_genes, drop = FALSE]
+
+dim(vst)
+```
+
+### Expand gene-pathway membership
+
+MitoCarta pathway annotations contain multiple memberships per gene (`|` delimiter). A gene may appear under several pathways at several hierarchy levels (`>` delimiter).
+
+```{r expand-pathways}
+
+# separate annotations into 4 levels
+mito_long <- annot %>%
+  filter(pathway != "0") %>%
+  separate_rows(pathway, sep = "\\s*\\|\\s*") %>%
+  separate(pathway, into = c("level1", "level2", "level3", "level4"),
+           sep = "\\s*>\\s*", fill = "right", remove = FALSE)
+
+# 7 categories
+gene_to_level1 <- mito_long %>% distinct(symbol, level1)
+gene_to_level2 <- mito_long %>% drop_na(level2) %>% distinct(symbol, level1, level2)
+
+# minimum 5 genes per level2 sub-pathway to avoid noisy groups
+level2_sizes <- gene_to_level2 %>% count(level2, name = "n_genes")
+level2_keep  <- level2_sizes %>% filter(n_genes >= 5) %>% pull(level2)
+
+# check for dropped pathways
+n_dropped <- nrow(level2_sizes) - length(level2_keep)
+
+cat(sprintf("Dropping %d / %d level2 sub-pathways with <5 genes\n",
+            n_dropped, nrow(level2_sizes)))
+
+gene_to_level2 <- gene_to_level2 %>% filter(level2 %in% level2_keep)
+
+cat(sprintf("Feature counts: level1 = %d, level2 (>=5 genes) = %d\n",
+            n_distinct(gene_to_level1$level1), n_distinct(gene_to_level2$level2)))
+
+```
+
+### Restrict to early-stage (AJCC I-II)
+
+Deriving on the full cohort would let the model learn mostly from late-stage patients (118 of 174 total events), producing a molecular proxy for stage rather than a marker of occult risk in patients staging can't already flag.
+
+```{r restrict-early-stage}
+
+# Add filter to keep only Stage I and II
+clin_early <- clin %>%
+  filter(stage %in% c("Stage I", "Stage II")) %>%
+  mutate(stage = factor(stage, levels = c("Stage I", "Stage II")),
+      sex = factor(sex))
+
+# vst counts data filtered for the same early stage patients
+vst_early <- vst[clin_early$patient, , drop = FALSE]
+
+cat(sprintf("Early-stage set: n = %d, events = %d\n", nrow(clin_early), sum(clin_early$OS)))
+```
+
+### Pathway scoring function
+
+Score = mean of per-gene z-scores among member genes, z-scored **within** the supplied expression matrix, then rescaled to unit SD so downstream Cox HRs read "per 1 SD."
+
+[Inferring Pathway Activity toward Precise Disease Classification](https://pmc.ncbi.nlm.nih.gov/articles/PMC2563693/#s3)
+
+Mito groups level 1 and level 2 scores are used below for figures (KM split, forest plot) in the full early-stage set. Later in the modeling phase, these features will be refit **inside each CV fold** using only that fold's training data, not reused from here.
+
+```{r score-pathways-fn}
+
+# mean z-scoring function 
+score_pathways <- function(expr_mat, gene_map, pathway_col) {
+  gene_z <- scale(expr_mat[, intersect(colnames(expr_mat), unique(gene_map$symbol)), drop = FALSE])
+
+  pathways <- unique(gene_map[[pathway_col]])
+  scores <- sapply(pathways, function(p) {
+    genes_in_p <- gene_map$symbol[gene_map[[pathway_col]] == p]
+    genes_in_p <- intersect(genes_in_p, colnames(gene_z))
+    rowMeans(gene_z[, genes_in_p, drop = FALSE], na.rm = TRUE)
+  })
+  colnames(scores) <- pathways
+  scores <- scale(scores, center = TRUE, scale = TRUE) # rescale to unit SD
+  as.data.frame(scores)
+}
+
+# 7 top-level categories
+level1_scores <- score_pathways(vst_early, gene_to_level1, "level1")
+pathway_scores_level1 <- bind_cols(clin_early, level1_scores)
+
+saveRDS(pathway_scores_level1, "data/processed/pathway_scores_level1.rds")
+
+ # 36 sub-pathways, >=5 genes
+level2_scores <- score_pathways(vst_early, gene_to_level2, "level2")
+pathway_scores_level2 <- bind_cols(clin_early, level2_scores)
+
+saveRDS(pathway_scores_level2, "data/processed/pathway_scores_level2.rds")
+
+kable(data.frame(pathway = colnames(level1_scores)), caption = "7 level1 MitoPathway categories")
+```
+
+## Figure 1: QC — PCA of mitochondrial expression by stage
+
+Full cohort QC check for batch clustering.
+
+```{r fig1-qc-pca}
+pca_input <- scale(vst[, intersect(colnames(vst), annot$symbol), drop = FALSE])
+pca_fit <- prcomp(pca_input, center = FALSE, scale. = FALSE)
+pve <- round(100 * (pca_fit$sdev^2 / sum(pca_fit$sdev^2))[1:2], 1)
+
+pca_df <- data.frame(patient = rownames(pca_input),
+                     PC1 = pca_fit$x[, 1], PC2 = pca_fit$x[, 2]) %>%
+                                         left_join(clin, by = "patient")
+
+fig1_qc_pca <- ggplot(pca_df, aes(PC1, PC2, color = stage)) +
+  geom_point(alpha = 0.7, size = 2) +
+  labs(title = "QC: PCA of mitochondrial gene expression by stage",
+       x = sprintf("PC1 (%.1f%%)", pve[1]),
+       y = sprintf("PC2 (%.1f%%)", pve[2]),
+       color = "AJCC stage") +
+  theme_minimal(base_size = 13)
+
+fig1_qc_pca
+
+ggsave("figures/fig1_qc_pca.png", fig1_qc_pca, width = 6, height = 5, dpi = 150)
+```
+
+## Figure 2: KM by OXPHOS median split, early-stage only
+
+Directional prediction stated in advance: low OXPHOS → higher hazard.
+
+```{r fig2-km-oxphos}
+
+# Kaplan meiers 
+km_df <- pathway_scores_level1 %>%
+  mutate(oxphos_group = if_else(OXPHOS >= median(OXPHOS), "High OXPHOS", "Low OXPHOS"),
+         oxphos_group = factor(oxphos_group, levels = c("Low OXPHOS", "High OXPHOS")))
+
+fit_km <- survfit(Surv(OS.time, OS) ~ oxphos_group, data = km_df)
+
+fig2_km_oxphos <- ggsurvplot(
+  fit_km, data = km_df,
+  pval = TRUE, conf.int = TRUE,
+  risk.table = TRUE,
+  palette = c("#D55E00", "#0072B2"),
+  legend.title = "OXPHOS score",
+  legend.labs = c("Low (below median)", "High (at/above median)"),
+  title = "Overall survival by OXPHOS pathway score, early-stage ccRCC (n = 320)",
+  xlab = "Days"
+)
+
+fig2_km_oxphos
+ggsave("figures/fig2_km_oxphos.png", fig2_km_oxphos$plot, width = 7, height = 5.5, dpi = 150)
+
+surv_pvalue(fit_km)
+```
+
+## Figure 3: Forest plot — multivariable Cox, 7 level1 pathway scores
+
+Adjusted for age, sex, stage (I vs II). This is rung 1 on the model ladder.
+
+```{r fig3-forest-level1}
+cox_formula <- as.formula(
+  paste("Surv(OS.time, OS) ~ age + sex + stage +",
+        paste0("`", colnames(level1_scores), "`", collapse = " + "))
+)
+fit_cox_level1 <- coxph(cox_formula, data = pathway_scores_level1)
+
+fig3_forest_level1 <- ggforest(
+  fit_cox_level1, data = pathway_scores_level1,
+  main = "Multivariable Cox: 7 top-level MitoPathway scores\n(early-stage ccRCC, n = 320, 56 events)",
+  fontsize = 1.1
+) +
+  theme(plot.title = element_text(size = 16, face = "bold"), axis.text.x = element_text(size = 10))
+
+fig3_forest_level1
+ggsave("figures/fig3_forest_level1.png", fig3_forest_level1, width = 10, height = 6.5, dpi = 600)
+
+summary(fit_cox_level1)
+```
+
+## Cross Validation structure
+
+Helper functions reused by all nested-CV models below (Cox, elastic net, and DeepSurv).
+
+Nested CV: outer loop gives an honest performance estimate; inner loop (`cv.glmnet`, or manual for Cox/DeepSurv) tunes/fits on training data only.
+
+Gene-level z-scoring and pathway averaging are refit **inside each outer training fold** to fit without data leakage using `score_pathways()` from earlier. Function to calculate c-index `get_cindex()` and `build_clinical_matrix()` are also defined here since they're shared across models too.
+
+```{r pathway-scaler-fns}
+
+fit_pathway_scaler <- function(expr_mat, gene_map, pathway_col) {
+  genes <- intersect(colnames(expr_mat), unique(gene_map$symbol))
+  mu  <- colMeans(expr_mat[, genes, drop = FALSE])
+  sdv <- apply(expr_mat[, genes, drop = FALSE], 2, sd)
+  sdv[sdv == 0] <- 1e-8  # guard against zero-variance genes in small folds
+
+  pathways <- unique(gene_map[[pathway_col]])
+  pathway_members <- lapply(pathways, function(p) {
+    intersect(gene_map$symbol[gene_map[[pathway_col]] == p], genes)
+  })
+  names(pathway_members) <- pathways
+
+  gene_z_train <- sweep(sweep(expr_mat[, genes, drop = FALSE], 2, mu, "-"), 2, sdv, "/")
+  raw_scores <- sapply(pathway_members, function(g) rowMeans(gene_z_train[, g, drop = FALSE], na.rm = TRUE))
+  colnames(raw_scores) <- pathways
+  path_mu <- colMeans(raw_scores)
+  path_sd <- apply(raw_scores, 2, sd)
+  path_sd[path_sd == 0] <- 1e-8
+
+  list(genes = genes, mu = mu, sdv = sdv, pathway_members = pathway_members,
+       path_mu = path_mu, path_sd = path_sd, pathways = pathways)
+}
+
+apply_pathway_scaler <- function(expr_mat, scaler) {
+  gene_z <- sweep(sweep(expr_mat[, scaler$genes, drop = FALSE], 2, scaler$mu, "-"), 2, scaler$sdv, "/")
+  raw_scores <- sapply(scaler$pathway_members, function(g) rowMeans(gene_z[, g, drop = FALSE], na.rm = TRUE))
+  colnames(raw_scores) <- scaler$pathways
+  scaled <- sweep(sweep(raw_scores, 2, scaler$path_mu, "-"), 2, scaler$path_sd, "/")
+  as.data.frame(scaled)
+}
+
+get_cindex <- function(lp, time, status) {
+  # lp = risk score; higher lp should mean higher hazard / shorter survival.
+  # reverse = TRUE is required here because survival::concordance() assumes
+  # larger x -> longer survival by default, the opposite of a risk score.
+  cc <- survival::concordance(survival::Surv(time, status) ~ lp, reverse = TRUE)
+  as.numeric(cc$concordance)
+}
+
+
+build_clinical_matrix <- function(clin_df) {
+  model.matrix(~ age + sex + stage, data = clin_df)[, -1, drop = FALSE]  # drop intercept
+}
+```
+
+Nested-CV settings used by the Cox, EN-7, and EN-36 chunks below (DeepSurv uses its own single 5-fold split).
+
+```{r cv-constants}
+n_outer_folds <- 5
+n_repeats <- 5
+```
+
+Standard architecture 2 hidden layers x 32 units, dropout 0.3, fixed learning rate and epochs.
+
+[DeepSurv: personalized treatment recommender system using a Cox proportional hazards deep neural network](https://rdcu.be/fwA8d)
+
+Single 5-fold CV with 56 events. Hyperparameter tuning and repeated CV could be attempted but is likely to overfit given few events and many parameters..
+
+```{r deepsurv-setup}
+library(torch)
+torch_manual_seed(125)
+
+cox_loss <- function(risk, time, status) {
+  # risk: 1D tensor, log-hazard / linear predictor from the network
+  # sort descending by time so the risk set at each event is a running cumsum
+  order_idx <- order(as.numeric(time), decreasing = TRUE)
+  risk_sorted   <- risk[order_idx]
+  status_sorted <- torch_tensor(status[order_idx], dtype = torch_float())
+
+  log_cumsum_risk <- torch_logcumsumexp(risk_sorted, dim = 1)
+  event_term <- (risk_sorted - log_cumsum_risk) * status_sorted
+  n_events <- torch_sum(status_sorted)
+  -torch_sum(event_term) / n_events
+}
+
+deepsurv_net <- nn_module(
+  "DeepSurv",
+  initialize = function(input_dim, hidden = 32, dropout = 0.3) {
+    self$fc1 <- nn_linear(input_dim, hidden)
+    self$fc2 <- nn_linear(hidden, hidden)
+    self$fc3 <- nn_linear(hidden, 1)
+    self$drop <- nn_dropout(dropout)
+  },
+  forward = function(x) {
+    x <- nnf_relu(self$fc1(x))
+    x <- self$drop(x)
+    x <- nnf_relu(self$fc2(x))
+    x <- self$drop(x)
+    x <- self$fc3(x)
+    x$squeeze(2)
+  }
+)
+
+fit_clinical_scaler <- function(clin_df) {
+  age_mu <- mean(clin_df$age)
+  age_sd <- sd(clin_df$age)
+  list(age_mu = age_mu, age_sd = age_sd)
+}
+
+build_clinical_features <- function(clin_df, scaler) {
+  age_z <- (clin_df$age - scaler$age_mu) / scaler$age_sd
+  mm <- model.matrix(~ sex + stage, data = clin_df)[, -1, drop = FALSE]  
+  cbind(age = age_z, mm)
+}
+```
+
+## Rung 0/1 Model comparison baseline
+
+To use in final model comparison, I'm getting repeated-CV C-index for rung 1 (multivariable Cox, 7 level1 features + age/sex/stage).
+
+```{r nested-cv-rung1}
+results_rung1 <- vector("list", n_repeats * n_outer_folds)
+idx <- 1
+
+for (rep in seq_len(n_repeats)) {
+  set.seed(100 + rep)
+  fold_id <- sample(rep_len(1:n_outer_folds, nrow(clin_early)))
+
+  for (k in seq_len(n_outer_folds)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+    clin_train <- clin_early[train_idx, ]
+    clin_test  <- clin_early[test_idx, ]
+    vst_train  <- vst_early[train_idx, , drop = FALSE]
+    vst_test   <- vst_early[test_idx, , drop = FALSE]
+
+    if (sum(clin_train$OS) < 5 || sum(clin_test$OS) < 2) next
+
+    scaler <- fit_pathway_scaler(vst_train, gene_to_level1, "level1")
+    train_df <- bind_cols(clin_train, apply_pathway_scaler(vst_train, scaler))
+    test_df  <- bind_cols(clin_test,  apply_pathway_scaler(vst_test, scaler))
+
+    f <- as.formula(paste("Surv(OS.time, OS) ~ age + sex + stage +",
+                           paste0("`", scaler$pathways, "`", collapse = " + ")))
+    fit <- coxph(f, data = train_df)
+    lp_test <- predict(fit, newdata = test_df, type = "lp")
+    c_idx <- get_cindex(lp_test, test_df$OS.time, test_df$OS)
+
+    results_rung1[[idx]] <- data.frame(repeat_num = rep, fold = k, c_index = c_idx)
+    idx <- idx + 1
+  }
+}
+
+results_rung1 <- bind_rows(results_rung1)
+rung1_summary <- results_rung1 %>%
+  summarise(mean_c = mean(c_index), sd_c = sd(c_index), n_folds = n(),
+            ci_lower = mean_c - 1.96 * sd_c / sqrt(n_folds),
+            ci_upper = mean_c + 1.96 * sd_c / sqrt(n_folds))
+
+kable(rung1_summary, digits = 3, caption = "Rung 1: mean C-index across outer folds")
+```
+
+Elastic net on the same 7 level1 categories used by Cox and DeepSurv above — isolates model complexity as the only thing varying in the primary ladder (the 36-feature version is a separate, secondary comparison further down).
+
+```{r nested-cv-rung2}
+set.seed(125)
+
+results_rung2 <- vector("list", n_repeats * n_outer_folds)
+selected_names_rung2 <- vector("list", n_repeats * n_outer_folds)
+idx <- 1
+for (rep in seq_len(n_repeats)) {
+  set.seed(100 + rep)
+  fold_id <- sample(rep_len(1:n_outer_folds, nrow(clin_early)))
+  for (k in seq_len(n_outer_folds)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+    clin_train <- clin_early[train_idx, ]
+    clin_test  <- clin_early[test_idx, ]
+    vst_train  <- vst_early[train_idx, , drop = FALSE]
+    vst_test   <- vst_early[test_idx, , drop = FALSE]
+    if (sum(clin_train$OS) < 5 || sum(clin_test$OS) < 2) next
+    scaler <- fit_pathway_scaler(vst_train, gene_to_level1, "level1")
+    path_train <- as.matrix(apply_pathway_scaler(vst_train, scaler))
+    path_test  <- as.matrix(apply_pathway_scaler(vst_test, scaler))
+    clin_mat_train <- build_clinical_matrix(clin_train)
+    clin_mat_test  <- build_clinical_matrix(clin_test)
+    X_train <- cbind(clin_mat_train, path_train)
+    X_test  <- cbind(clin_mat_test, path_test)
+    stopifnot(identical(colnames(X_train), colnames(X_test)))
+    penalty_factor <- c(rep(0, ncol(clin_mat_train)), rep(1, ncol(path_train)))
+    y_train <- survival::Surv(clin_train$OS.time, clin_train$OS)
+    cvfit <- glmnet::cv.glmnet(X_train, y_train, family = "cox", alpha = 0.5,
+                            type.measure = "C", nfolds = 5,
+                            penalty.factor = penalty_factor,
+                            cox.ties = "efron")
+ 
+    lp_test <- as.numeric(predict(cvfit, newx = X_test, s = "lambda.min"))
+    c_idx <- get_cindex(lp_test, clin_test$OS.time, clin_test$OS)
+    coefs <- as.matrix(coef(cvfit, s = "lambda.min"))
+    n_pathway_selected <- sum(coefs[colnames(path_train), ] != 0)
+ 
+    pathway_coefs <- coefs[colnames(path_train), , drop = FALSE]
+    selected_names_rung2[[idx]] <- colnames(path_train)[pathway_coefs[, 1] != 0]
+ 
+    results_rung2[[idx]] <- data.frame(repeat_num = rep, fold = k,
+                                      n_train = length(train_idx), n_test = length(test_idx),
+                                      n_events_test = sum(clin_test$OS),
+                                      c_index = c_idx,
+                                      lambda_min = cvfit$lambda.min,
+                                      n_pathway_selected = n_pathway_selected)
+    idx <- idx + 1
+  }
+}
+results_rung2 <- bind_rows(results_rung2)
+selected_names_rung2 <- selected_names_rung2[!sapply(selected_names_rung2, is.null)]
+kable(results_rung2, digits = 3, caption = "Elastic net, 7 categories: per-fold nested CV results")
+
+rung2_summary <- results_rung2 %>%
+  summarise(mean_c = mean(c_index), sd_c = sd(c_index), n_folds = n(),
+            ci_lower = mean_c - 1.96 * sd_c / sqrt(n_folds),
+            ci_upper = mean_c + 1.96 * sd_c / sqrt(n_folds))
+  
+kable(rung2_summary, digits = 3, caption = "Elastic net, 7 categories: mean C-index (primary-ladder version)")
+
+```
+
+## Rung 3: DeepSurv (R torch), 7 level1 pathway scores + clinical covariates
+
+Single 5-fold CV evaluating the pre-specified architecture defined in `deepsurv-setup` above completes the primary analysis ladder (Cox -\> Elastic net -\> DeepSurv).
+
+```{r deepsurv-cv-rung3}
+set.seed(125)
+n_folds <- 5
+fold_id <- sample(rep_len(1:n_folds, nrow(clin_early)))
+
+lr <- 0.005
+n_epochs <- 150
+
+results_rung3 <- vector("list", n_folds)
+
+for (k in seq_len(n_folds)) {
+  train_idx <- which(fold_id != k)
+  test_idx  <- which(fold_id == k)
+
+  clin_train <- clin_early[train_idx, ]
+  clin_test  <- clin_early[test_idx, ]
+  vst_train  <- vst_early[train_idx, , drop = FALSE]
+  vst_test   <- vst_early[test_idx, , drop = FALSE]
+
+  # molecular: level1 (7 categories), scaler fit on train only
+  path_scaler <- fit_pathway_scaler(vst_train, gene_to_level1, "level1")
+  path_train <- as.matrix(apply_pathway_scaler(vst_train, path_scaler))
+  path_test  <- as.matrix(apply_pathway_scaler(vst_test, path_scaler))
+
+  # clinical: age standardized on train only, sex/stage dummy-coded
+  clin_scaler <- fit_clinical_scaler(clin_train)
+  clin_mat_train <- build_clinical_features(clin_train, clin_scaler)
+  clin_mat_test  <- build_clinical_features(clin_test, clin_scaler)
+
+  X_train <- cbind(clin_mat_train, path_train)
+  X_test  <- cbind(clin_mat_test, path_test)
+
+  
+  stopifnot(identical(colnames(X_train), colnames(X_test)))
+
+  X_train_t <- torch_tensor(X_train, dtype = torch_float())
+  X_test_t  <- torch_tensor(X_test, dtype = torch_float())
+
+  net <- deepsurv_net(input_dim = ncol(X_train))
+  optimizer <- optim_adam(net$parameters, lr = lr)
+
+  net$train()
+  for (epoch in seq_len(n_epochs)) {
+    optimizer$zero_grad()
+    risk <- net(X_train_t)
+    loss <- cox_loss(risk, clin_train$OS.time, clin_train$OS)
+    loss$backward()
+    optimizer$step()
+  }
+
+  net$eval()
+  with_no_grad({
+    risk_test <- as.numeric(net(X_test_t))
+  })
+
+  c_idx <- get_cindex(risk_test, clin_test$OS.time, clin_test$OS)
+  final_train_loss <- as.numeric(loss)
+
+  results_rung3[[k]] <- data.frame(fold = k, n_train = length(train_idx), n_test = length(test_idx),
+                                    n_events_test = sum(clin_test$OS),
+                                    c_index = c_idx, final_train_loss = final_train_loss)
+}
+
+results_rung3 <- bind_rows(results_rung3)
+kable(results_rung3, digits = 3, caption = "Rung 3 (DeepSurv): per-fold results, single 5-fold CV")
+
+rung3_summary <- results_rung3 %>%
+  summarise(mean_c = mean(c_index), sd_c = sd(c_index), n_folds = n(),
+            ci_lower = mean_c - 1.96 * sd_c / sqrt(n_folds),
+            ci_upper = mean_c + 1.96 * sd_c / sqrt(n_folds))
+kable(rung3_summary, digits = 3, caption = "Rung 3 (DeepSurv): mean C-index (single 5-fold, no repeats)")
+```
+
+## Rung 2b: Elastic net, 36 sub-pathway categories + clinical
+
+Same structure as the rung 2 (7 level1 categories) run, but on the 36 sub-pathway. The 36-feature elastic net run gives a secondary model comparison (dimensionality effect at fixed model class).
+
+```{r nested-cv-rung2b}
+
+set.seed(125)
+results_rung2b <- vector("list", n_repeats * n_outer_folds)
+selected_names_rung2b <- vector("list", n_repeats * n_outer_folds)
+idx <- 1
+for (rep in seq_len(n_repeats)) {
+  set.seed(100 + rep)
+  fold_id <- sample(rep_len(1:n_outer_folds, nrow(clin_early)))
+  for (k in seq_len(n_outer_folds)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+    clin_train <- clin_early[train_idx, ]
+    clin_test  <- clin_early[test_idx, ]
+    vst_train  <- vst_early[train_idx, , drop = FALSE]
+    vst_test   <- vst_early[test_idx, , drop = FALSE]
+    if (sum(clin_train$OS) < 5 || sum(clin_test$OS) < 2) next
+    scaler <- fit_pathway_scaler(vst_train, gene_to_level2, "level2")
+    path_train <- as.matrix(apply_pathway_scaler(vst_train, scaler))
+    path_test  <- as.matrix(apply_pathway_scaler(vst_test, scaler))
+    clin_mat_train <- build_clinical_matrix(clin_train)
+    clin_mat_test  <- build_clinical_matrix(clin_test)
+    X_train <- cbind(clin_mat_train, path_train)
+    X_test  <- cbind(clin_mat_test, path_test)
+    stopifnot(identical(colnames(X_train), colnames(X_test)))
+    penalty_factor <- c(rep(0, ncol(clin_mat_train)), rep(1, ncol(path_train)))
+    y_train <- survival::Surv(clin_train$OS.time, clin_train$OS)
+    cvfit <- glmnet::cv.glmnet(X_train, y_train, family = "cox", alpha = 0.5,
+                            type.measure = "C", nfolds = 5,
+                            penalty.factor = penalty_factor,
+                            cox.ties = "efron")
+ 
+    lp_test <- as.numeric(predict(cvfit, newx = X_test, s = "lambda.min"))
+    c_idx <- get_cindex(lp_test, clin_test$OS.time, clin_test$OS)
+    coefs <- as.matrix(coef(cvfit, s = "lambda.min"))
+    n_pathway_selected <- sum(coefs[colnames(path_train), ] != 0)
+ 
+    pathway_coefs <- coefs[colnames(path_train), , drop = FALSE]
+    selected_names_rung2b[[idx]] <- colnames(path_train)[pathway_coefs[, 1] != 0]
+ 
+    results_rung2b[[idx]] <- data.frame(repeat_num = rep, fold = k,
+                                      n_train = length(train_idx), n_test = length(test_idx),
+                                      n_events_test = sum(clin_test$OS),
+                                      c_index = c_idx,
+                                      lambda_min = cvfit$lambda.min,
+                                      n_pathway_selected = n_pathway_selected)
+    idx <- idx + 1
+  }
+}
+results_rung2b <- bind_rows(results_rung2b)
+selected_names_rung2b <- selected_names_rung2b[!sapply(selected_names_rung2b, is.null)]
+ 
+kable(results_rung2b, digits = 3, caption = "Rung 2b (elastic-net, 36 sub-pathways): per-fold nested CV results")
+
+rung2b_summary <- results_rung2b %>%
+  summarise(mean_c = mean(c_index), sd_c = sd(c_index), n_folds = n(),
+            ci_lower = mean_c - 1.96 * sd_c / sqrt(n_folds),
+            ci_upper = mean_c + 1.96 * sd_c / sqrt(n_folds))
+kable(rung2b_summary, digits = 3, caption = "Rung 2b (elastic-net, 36 sub-pathways): mean C-index across outer folds/repeats")
+```
+
+## Figure 4 - model comparison on 7-level1 mito gene categories + clinical features
+
+Plots the three primary-ladder C-indices (Cox, EN-7, DeepSurv) with 95% CIs against a chance-level (0.5) reference line.
+
+```{r fig4-cindex-by-rung-v2}
+fig4_data <- bind_rows(
+  rung1_summary %>% mutate(rung = "Cox (7 categories + clinical)"),
+  rung2_summary   %>% mutate(rung = "Elastic net (7 categories + clinical)"),
+     rung2b_summary %>% mutate(rung = "Elastic net (36 sub-pathways + clinical)"),
+  rung3_summary %>% mutate(rung = "DeepSurv (7 categories + clinical)")
+)
+fig4_data$rung <- factor(fig4_data$rung, levels = rev(fig4_data$rung))  # keep ladder order top-to-bottom
+
+fig4_cindex_by_rung <- ggplot(fig4_data, aes(x = rung, y = mean_c)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.15) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
+  coord_flip() +
+  labs(title = "Cross-validated C-index by model complexity",
+       # subtitle = taby"Uniform feature set (7 MitoPathway categories + age/sex/stage) \n across all three models",
+       x = NULL, y = "Harrell's C-index (mean \u00b1 95% CI)") +
+  theme_minimal(base_size = 20)
+
+fig4_cindex_by_rung
+ggsave("figures/fig4_cindex_by_rung.png", fig4_cindex_by_rung, width = 7, height = 4, dpi = 900)
+```
+
+## Secondary comparison: dimensionality effect (elastic net only, 7 vs 36 features)
+
+Same model class (elastic net) and clinical baseline throughout; only feature resolution changes. Isolates dimensionality from model complexity, which the primary ladder (Figure 4) does not test on its own.
+
+```{r secondary-dimensionality-comparison}
+dimensionality_comparison <- bind_rows(
+  rung2_summary    %>% mutate(features = "7 categories (level1)"),
+  rung2b_summary %>% mutate(features = "36 sub-pathways (level2)")
+) %>% select(features, mean_c, sd_c, ci_lower, ci_upper)
+
+kable(dimensionality_comparison, digits = 3,
+      caption = "Elastic net only: C-index by feature dimensionality (clinical covariates held constant)")
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# ------------------------------------------------------------------------------
+# Reusable retention barplot function
+# ------------------------------------------------------------------------------
+plot_retention <- function(selected_names_list, model_label, top_n = NULL) {
+  n_folds <- length(selected_names_list)
+
+  retention_df <- selected_names_list %>%
+    unlist() %>%
+    table() %>%
+    as.data.frame() %>%
+    setNames(c("category", "n_selected")) %>%
+    mutate(pct_selected = n_selected / n_folds) %>%
+    arrange(desc(pct_selected)) 
+
+  if (!is.null(top_n)) {
+    retention_df <- head(retention_df, top_n)
+  }
+
+  retention_df <- retention_df %>%
+    mutate(category = factor(category, levels = category[order(pct_selected)]))
+
+ retention_df %>%
+    slice_head(n=10)%>%
+  ggplot(aes(x = category, y = pct_selected)) +
+    geom_col(fill = "#1D9E75", width = 0.7) +
+    geom_text(aes(label = scales::percent(pct_selected, accuracy = 1)),
+              hjust = -0.15, size = 3.5) +
+    coord_flip() +
+    scale_y_continuous(
+      labels = scales::percent_format(accuracy = 1),
+      limits = c(0, 1.05),
+      expand = c(0, 0)
+    ) +
+    labs(
+      title = "Elastic net category retention across cross-validation folds",
+      subtitle = paste0("Fraction of ", n_folds, " folds retaining each feature at lambda.min (", model_label, ")"),
+      x = NULL,
+      y = "Fraction of folds retained"
+    ) +
+    theme_minimal(base_size = 20) +
+    theme(
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", size = 13),
+      plot.subtitle = element_text(color = "gray40", size = 10.5)
+    )
+}
+
+# ------------------------------------------------------------------------------
+# 7-category plot (as before)
+# ------------------------------------------------------------------------------
+plot_retention(selected_names_rung2, "7-category model")
+ggsave("pathway_retention_7cat.png", width = 7.5, height = 5, dpi = 300)
+
+# ------------------------------------------------------------------------------
+# 36-sub-pathway plot
+# All 36 shown; height scaled up since there are far more bars than the
+# 7-category version. If it's too dense to read, use top_n = 20 or similar.
+# ------------------------------------------------------------------------------
+plot_retention(selected_names_rung2b, "36-sub-pathway model")
+ggsave("pathway_retention_36subpath.png", width = 8, height = 10, dpi = 300)
+
+# Optional: top 15 only, if the full 36-bar version is too cluttered
+# plot_retention(selected_names_rung2b, "36-sub-pathway model, top 15", top_n = 15)
+# ggsave("pathway_retention_36subpath_top15.png", width = 7.5, height = 6, dpi = 300)
+```
